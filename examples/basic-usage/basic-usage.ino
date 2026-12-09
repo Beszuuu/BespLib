@@ -1,7 +1,7 @@
 #define LOG_LEVEL 3
 
 #include <Arduino.h>
-#include <besp-lib.h>
+#include <BespLib.h>
 
 struct DemoConfig {
     uint32_t bootCount;
