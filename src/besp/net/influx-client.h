@@ -262,7 +262,7 @@ private:
         http.addHeader(F("Authorization"), s_authHeader);
         http.addHeader(F("Content-Type"), F("text/plain"));
 
-        const int32_t httpCode = static_cast<int32_t>(http.POST(reinterpret_cast<const uint8_t*>(lineProtocol), len));
+        const int32_t httpCode = static_cast<int32_t>(http.POST(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(lineProtocol)), len));
         http.end();
         return httpCode;
     }
@@ -282,7 +282,7 @@ private:
         http.addHeader(F("Accept"), F("application/csv"));
 
         const size_t queryLen = strlen(fluxQuery);
-        outHttpCode           = static_cast<int32_t>(http.POST(reinterpret_cast<const uint8_t*>(fluxQuery), queryLen));
+        outHttpCode           = static_cast<int32_t>(http.POST(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(fluxQuery)), queryLen));
         if (outHttpCode != 200) {
             http.end();
             return false;
