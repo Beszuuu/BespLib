@@ -143,10 +143,26 @@ public:
         }
 
         m_header.head += frameSize;
-        if (m_header.head + FRAME_OVERHEAD > m_header.maxBytes) {
-            m_header.head = DATA_START;
-        }
         ++m_header.count;
+
+        // Jesli za nowa ramka zostalo mniej niz FRAME_OVERHEAD bajtow, jawnie zawin head (z zachowaniem spójnosci tail)
+        if ((m_header.head + FRAME_OVERHEAD) > m_header.maxBytes) {
+            while (m_header.count > 0U && m_header.tail >= m_header.head) {
+                if (!dropOldestFrame(file)) {
+                    resetLocked(file);
+                    break;
+                }
+            }
+            if (m_header.count > 0U && (m_header.maxBytes - m_header.head) >= sizeof(uint16_t)) {
+                uint16_t sentinel = WRAP_SENTINEL;
+                file.seek(m_header.head, SeekSet);
+                file.write(reinterpret_cast<const uint8_t*>(&sentinel), sizeof(sentinel));
+            }
+            m_header.head = DATA_START;
+            if (m_header.count == 0U) {
+                m_header.tail = DATA_START;
+            }
+        }
 
         bool ok = writeHeader(file);
         file.close();
@@ -410,6 +426,17 @@ private:
             m_header.tail = DATA_START;
         } else if (m_header.tail + FRAME_OVERHEAD > m_header.maxBytes) {
             m_header.tail = DATA_START;
+        } else {
+            // Normalizacja tail: jesli nastepna pozycja zawiera WRAP_SENTINEL, przeskocz od razu na DATA_START
+            uint8_t nextLenRaw[sizeof(uint16_t)];
+            file.seek(m_header.tail, SeekSet);
+            if (file.read(nextLenRaw, sizeof(nextLenRaw)) == sizeof(nextLenRaw)) {
+                uint16_t nextLen = 0U;
+                memcpy(&nextLen, nextLenRaw, sizeof(nextLen));
+                if (nextLen == WRAP_SENTINEL) {
+                    m_header.tail = DATA_START;
+                }
+            }
         }
 
         return true;

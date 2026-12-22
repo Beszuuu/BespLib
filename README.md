@@ -1,6 +1,6 @@
-# BespLib (v2.1.0)
+# BespLib (v2.1.2)
 
-Lekka, modułowa biblioteka **header-only** dla **ESP8266** i **ESP32** zgodna ze Standardem Pisania Kodu ESP v4.0.
+Lekka, modułowa biblioteka **header-only** dla **ESP8266** i **ESP32** zgodna ze Standardem Pisania Kodu ESP v5.0.
 
 ## Struktura (`src/`)
 
@@ -44,5 +44,5 @@ git clone https://gitea.beszuuu.ovh/securesync/BespLib.git ~/Documents/Arduino/l
 ### PlatformIO (`platformio.ini`)
 ```ini
 lib_deps =
-    https://github.com/Beszuuu/BespLib.git#v2.1.0
+    https://github.com/Beszuuu/BespLib.git#v2.1.2
 ```

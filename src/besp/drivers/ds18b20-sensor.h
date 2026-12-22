@@ -24,7 +24,7 @@ public:
         const uint8_t clampedRes = (resolutionBits < 9U) ? 9U : ((resolutionBits > 12U) ? 12U : resolutionBits);
         const uint8_t clampedMax = (maxSensors == 0U || maxSensors > MAX_SENSORS) ? MAX_SENSORS : maxSensors;
 
-        m_conversionTimeoutMs = conversionTimeForResolution(clampedRes) + 200U;
+        m_conversionWaitMs = conversionTimeForResolution(clampedRes) + 20U;
         m_readTimer.setInterval((readIntervalMs > 0U) ? readIntervalMs : 1000U);
         m_readTimer.triggerNow();
 
@@ -66,8 +66,8 @@ public:
             return;
         }
 
-        const bool timedOut = (millis() - m_conversionStartMs) >= m_conversionTimeoutMs;
-        if (!m_sensors.isConversionComplete() && !timedOut) {
+        // Nieblokujace czekanie na katalogowy czas konwersji bez ciaglego odpytywania 1-Wire (ochrona przerwan)
+        if ((millis() - m_conversionStartMs) < m_conversionWaitMs) {
             return;
         }
 
@@ -123,7 +123,7 @@ private:
     uint8_t m_pin                    = 0U;
     uint8_t m_sensorCount            = 0U;
     uint32_t m_conversionStartMs     = 0U;
-    uint32_t m_conversionTimeoutMs   = 950U;
+    uint32_t m_conversionWaitMs      = 770U;
     bool m_isReady                   = false;
     bool m_isConverting              = false;
     bool m_hasNewReading             = false;

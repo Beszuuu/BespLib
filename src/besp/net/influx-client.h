@@ -233,8 +233,60 @@ private:
     static inline char s_payloadBuf[384]     = "";
     static inline NonBlockingTimer s_retryTimer{10000U};
 
+    class FixedBufferStream : public Stream {
+    public:
+        FixedBufferStream(char* buf, size_t cap) : m_buf(buf), m_cap(cap), m_pos(0U) {
+            if (m_buf != nullptr && m_cap > 0U) {
+                m_buf[0] = '\0';
+            }
+        }
+
+        size_t write(uint8_t b) override {
+            return write(&b, 1U);
+        }
+
+        size_t write(const uint8_t* data, size_t size) override {
+            Watchdog::feed();
+            if (data == nullptr || size == 0U || m_buf == nullptr || m_cap <= 1U) {
+                return size;
+            }
+            const size_t avail = (m_pos < (m_cap - 1U)) ? (m_cap - 1U - m_pos) : 0U;
+            const size_t copyN = (size < avail) ? size : avail;
+            if (copyN > 0U) {
+                memcpy(m_buf + m_pos, data, copyN);
+                m_pos += copyN;
+                m_buf[m_pos] = '\0';
+            }
+            return size;
+        }
+
+        int availableForWrite() override {
+            return static_cast<int>(m_cap);
+        }
+
+        int available() override {
+            return 0;
+        }
+
+        int read() override {
+            return -1;
+        }
+
+        int peek() override {
+            return -1;
+        }
+
+        void flush() override {
+        }
+
+    private:
+        char* m_buf;
+        size_t m_cap;
+        size_t m_pos;
+    };
+
     static void configureClientTimeout(WiFiClient& client) {
-#if defined(ESP32)
+#if defined(ESP32) && (!defined(ESP_IDF_VERSION_MAJOR) || (ESP_IDF_VERSION_MAJOR < 5))
         uint32_t timeoutSec = (s_timeoutMs + 999U) / 1000U;
         client.setTimeout((timeoutSec > 0U) ? timeoutSec : 1U);
 #else
@@ -244,8 +296,9 @@ private:
 
     static void configureSecureClient(WiFiClientSecure& client) {
         client.setInsecure();
-#if defined(ESP8266)
-        client.setBufferSizes(2048U, 512U);
+#if defined(ESP32)
+        uint32_t timeoutSec = (s_timeoutMs + 999U) / 1000U;
+        client.setHandshakeTimeout((timeoutSec > 0U) ? timeoutSec : 1U);
 #endif
         configureClientTimeout(client);
     }
@@ -253,6 +306,9 @@ private:
     static int32_t postWriteRequest(WiFiClient& client, const char* lineProtocol, size_t len) {
         HTTPClient http;
         http.setTimeout(static_cast<uint16_t>(s_timeoutMs));
+#if defined(ESP32)
+        http.setConnectTimeout(static_cast<int32_t>(s_timeoutMs));
+#endif
         http.setReuse(false);
 
         if (!http.begin(client, String(s_writeUrl))) {
@@ -270,6 +326,9 @@ private:
     static bool postFluxRequest(WiFiClient& client, const char* fluxQuery, char* outCsvBuf, size_t outBufSize, int32_t& outHttpCode) {
         HTTPClient http;
         http.setTimeout(static_cast<uint16_t>(s_timeoutMs));
+#if defined(ESP32)
+        http.setConnectTimeout(static_cast<int32_t>(s_timeoutMs));
+#endif
         http.setReuse(false);
 
         if (!http.begin(client, String(s_queryUrl))) {
@@ -288,28 +347,11 @@ private:
             return false;
         }
 
-        WiFiClient* stream     = http.getStreamPtr();
-        size_t pos             = 0U;
-        const uint32_t startMs = millis();
-
-        while (stream != nullptr && (http.connected() || stream->available() > 0) && pos < (outBufSize - 1U)) {
-            Watchdog::feed();
-
-            int avail = stream->available();
-            if (avail > 0) {
-                const size_t toRead = (static_cast<size_t>(avail) < (outBufSize - 1U - pos)) ? static_cast<size_t>(avail) : (outBufSize - 1U - pos);
-                const size_t got    = stream->readBytes(reinterpret_cast<uint8_t*>(outCsvBuf + pos), toRead);
-                pos += got;
-            } else if ((millis() - startMs) >= s_timeoutMs) {
-                break;
-            } else {
-                yield();
-            }
-        }
-
-        outCsvBuf[pos] = '\0';
+        // writeToStream dekoduje Transfer-Encoding: chunked bez alokacji String; pusty HTTP 200 = brak wynikow (OK)
+        FixedBufferStream sink(outCsvBuf, outBufSize);
+        const int streamRes = http.writeToStream(&sink);
         http.end();
-        return (pos > 0U);
+        return (streamRes >= 0);
     }
 
     static void rebuildEndpointsAndAuth() {

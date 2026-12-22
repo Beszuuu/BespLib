@@ -158,10 +158,16 @@ private:
     }
 
     static void IRAM_ATTR handleSlotPulse(uint8_t idx) {
+#if defined(ESP32)
+        portENTER_CRITICAL_ISR(&s_isrMux);
+#endif
         FlowmeterSensor* inst = s_slots[idx];
         if (inst != nullptr) {
             inst->m_pulseCount = inst->m_pulseCount + 1U;
         }
+#if defined(ESP32)
+        portEXIT_CRITICAL_ISR(&s_isrMux);
+#endif
     }
 
     static void IRAM_ATTR isrSlot0() {
