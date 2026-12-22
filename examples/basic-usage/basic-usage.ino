@@ -1,4 +1,5 @@
-#define LOG_LEVEL 3
+#define LOG_LEVEL            3
+#define LOG_WEB_BUFFER_LINES 16
 
 #include <Arduino.h>
 #include <BespLib.h>
@@ -15,25 +16,26 @@ static NonBlockingTimer s_heartbeatTimer(2000U);
 
 void setup() {
     Platform::init();
-    Logger::init(115200U, LOG_LEVEL);
+    Log::init(115200U, LOG_LEVEL);
     Watchdog::init(8000U);
 
-    if (ConfigStore::init(512U)) {
-        if (!ConfigStore::load(s_cfg, DEMO_MAGIC, DEMO_VERSION)) {
+    if (Eeprom::init(512U)) {
+        if (!Eeprom::load(s_cfg, DEMO_MAGIC, DEMO_VERSION)) {
             s_cfg.bootCount = 0U;
         }
         ++s_cfg.bootCount;
-        ConfigStore::save(s_cfg, DEMO_MAGIC, DEMO_VERSION);
+        Eeprom::save(s_cfg, DEMO_MAGIC, DEMO_VERSION);
     }
 
     s_heartbeatTimer.reset();
-    LogInfo("DEMO", "Started (bootCount=%lu)", static_cast<unsigned long>(s_cfg.bootCount));
+    Log::info("DEMO", "Started (bootCount=%lu)", static_cast<unsigned long>(s_cfg.bootCount));
+    Log::warn("Testowy log 1-argumentowy (domyslny tag APP)");
 }
 
 void loop() {
     Watchdog::feed();
 
     if (s_heartbeatTimer.isReady()) {
-        LogInfo("DEMO", "Alive, free heap=%lu B", static_cast<unsigned long>(Platform::getFreeHeap()));
+        Log::info("DEMO", "Alive, free heap=%lu B, bufferedLines=%u", static_cast<unsigned long>(Platform::getFreeHeap()), static_cast<unsigned int>(Log::getBufferedLineCount()));
     }
 }

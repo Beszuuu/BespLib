@@ -3,7 +3,7 @@
 #include <Arduino.h>
 #include <stdint.h>
 
-#include "logger.h"
+#include "log.h"
 
 #if defined(ESP32)
     #include <esp_idf_version.h>
@@ -51,9 +51,9 @@ public:
 #endif
 
         if (s_isReady) {
-            LogInfo("WATCHDOG", "Initialized (timeout=%lu ms)", static_cast<unsigned long>(timeoutMs));
+            Log::info("WATCHDOG", F("Initialized (timeout=%lu ms)"), static_cast<unsigned long>(timeoutMs));
         } else {
-            LogErr("WATCHDOG", "Initialization failed");
+            Log::error("WATCHDOG", F("Initialization failed"));
         }
 
         return s_isReady;
@@ -91,7 +91,7 @@ public:
     }
 
     static void reboot() {
-        LogWarn("WATCHDOG", "System reboot requested");
+        Log::warn("WATCHDOG", F("System reboot requested"));
         Serial.flush();
         ESP.restart();
     }
