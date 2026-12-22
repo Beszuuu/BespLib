@@ -11,8 +11,8 @@ struct DemoConfig {
 static constexpr uint16_t DEMO_MAGIC   = 0xBEEFU;
 static constexpr uint16_t DEMO_VERSION = 1U;
 
-static DemoConfig s_cfg = {0U};
-static NonBlockingTimer s_heartbeatTimer(2000U);
+static DemoConfig appConfig = {0U};
+static NonBlockingTimer heartbeatTimer(2000U);
 
 void setup() {
     Platform::init();
@@ -20,22 +20,22 @@ void setup() {
     Watchdog::init(8000U);
 
     if (Eeprom::init(512U)) {
-        if (!Eeprom::load(s_cfg, DEMO_MAGIC, DEMO_VERSION)) {
-            s_cfg.bootCount = 0U;
+        if (!Eeprom::load(appConfig, DEMO_MAGIC, DEMO_VERSION)) {
+            appConfig.bootCount = 0U;
         }
-        ++s_cfg.bootCount;
-        Eeprom::save(s_cfg, DEMO_MAGIC, DEMO_VERSION);
+        ++appConfig.bootCount;
+        Eeprom::save(appConfig, DEMO_MAGIC, DEMO_VERSION);
     }
 
-    s_heartbeatTimer.reset();
-    Log::info("DEMO", "Started (bootCount=%lu)", static_cast<unsigned long>(s_cfg.bootCount));
+    heartbeatTimer.reset();
+    Log::info("DEMO", "Started (bootCount=%lu)", static_cast<unsigned long>(appConfig.bootCount));
     Log::warn("Testowy log 1-argumentowy (domyslny tag APP)");
 }
 
 void loop() {
     Watchdog::feed();
 
-    if (s_heartbeatTimer.isReady()) {
+    if (heartbeatTimer.isReady()) {
         Log::info("DEMO", "Alive, free heap=%lu B, bufferedLines=%u", static_cast<unsigned long>(Platform::getFreeHeap()), static_cast<unsigned int>(Log::getBufferedLineCount()));
     }
 }

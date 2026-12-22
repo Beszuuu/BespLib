@@ -27,14 +27,14 @@ static constexpr char INFLUX_BUCKET[]      = "my-bucket";
 static constexpr char INFLUX_TOKEN[]       = "my-token";
 static constexpr char INFLUX_MEASUREMENT[] = "demo_metrics";
 
-static RingStorage s_offlineBuf;
-static NonBlockingTimer s_sampleTimer(5000U);
-static NonBlockingTimer s_fluxTimer(30000U);
+static RingStorage Storage;
+static NonBlockingTimer sampleTimer(5000U);
+static NonBlockingTimer fluxTimer(30000U);
 
-static char s_lineBuf[192]        = "";
-static char s_offlineLineBuf[256] = "";
-static char s_csvBuf[512]         = "";
-static uint8_t s_peekBuf[256]     = {};
+static char lineBuf[192]        = "";
+static char offlineLineBuf[256] = "";
+static char csvBuf[512]         = "";
+static uint8_t peekBuf[256]     = {};
 
 static void onOtaBeforeStart() {
     Log::warn("APP", F("OTA starting — pausing background tasks"));
@@ -46,19 +46,19 @@ static void onOtaAfterEnd() {
 
 // Krok 1 (cykl PLC): wyslij 1 rekord z kolejki offline, jesli WiFi jest gotowe
 static void drainOfflineBufferStep() {
-    if (!WifiManager::isConnected() || !InfluxClient::isReady() || s_offlineBuf.isEmpty()) {
+    if (!WifiManager::isConnected() || !InfluxClient::isReady() || Storage.isEmpty()) {
         return;
     }
 
     uint16_t len = 0U;
-    if (!s_offlineBuf.peek(s_peekBuf, sizeof(s_peekBuf) - 1U, len)) {
+    if (!Storage.peek(peekBuf, sizeof(peekBuf) - 1U, len)) {
         return;
     }
-    s_peekBuf[len] = '\0';
+    peekBuf[len] = '\0';
 
-    if (InfluxClient::writeLine(reinterpret_cast<const char*>(s_peekBuf), len)) {
-        s_offlineBuf.pop();
-        Log::info("APP", F("Flushed 1 offline record (remaining=%lu)"), static_cast<unsigned long>(s_offlineBuf.getCount()));
+    if (InfluxClient::writeLine(reinterpret_cast<const char*>(peekBuf), len)) {
+        Storage.pop();
+        Log::info("APP", F("Flushed 1 offline record (remaining=%lu)"), static_cast<unsigned long>(Storage.getCount()));
     }
 }
 
@@ -68,7 +68,7 @@ void setup() {
     Log::init(115200U, LOG_LEVEL);
     Watchdog::init(8000U);
     TimeSync::init();
-    s_offlineBuf.init("/offline.bin", 32768U, true);
+    Storage.init("/offline.bin", 32768U, true);
 
     // 2. Warstwa 3: Siec (konfiguracja przez struktury *Config)
     WifiConfig wifiCfg;
@@ -101,8 +101,8 @@ void setup() {
     influxCfg.retryIntervalMs = 10000U;
     InfluxClient::init(influxCfg);
 
-    s_sampleTimer.reset();
-    s_fluxTimer.reset();
+    sampleTimer.reset();
+    fluxTimer.reset();
     Log::info("APP", F("Setup complete (arch=%s)"), Platform::getArchName());
 }
 
@@ -115,16 +115,16 @@ void loop() {
     }
 
     // 2. WYSOKI PRIORYTET: zbieranie probki i zapis offline, gdy brak sieci
-    if (s_sampleTimer.isReady()) {
+    if (sampleTimer.isReady()) {
         const uint64_t tsMs = TimeSync::isSynced() ? (static_cast<uint64_t>(TimeSync::nowEpoch()) * 1000ULL) : 0ULL;
-        const int written   = snprintf(s_lineBuf, sizeof(s_lineBuf), "free_heap=%luu,rssi=%ldi", static_cast<unsigned long>(Platform::getFreeHeap()), static_cast<long>(WifiManager::getRssi()));
+        const int written   = snprintf(lineBuf, sizeof(lineBuf), "free_heap=%luu,rssi=%ldi", static_cast<unsigned long>(Platform::getFreeHeap()), static_cast<long>(WifiManager::getRssi()));
 
         if (written > 0 && InfluxClient::isReady()) {
-            bool sent = WifiManager::isConnected() && InfluxClient::writeFields(s_lineBuf, tsMs);
+            bool sent = WifiManager::isConnected() && InfluxClient::writeFields(lineBuf, tsMs);
             if (!sent) {
-                const int n = snprintf(s_offlineLineBuf, sizeof(s_offlineLineBuf), "%s,device=besp-demo %s", INFLUX_MEASUREMENT, s_lineBuf);
-                if (n > 0 && static_cast<size_t>(n) < sizeof(s_offlineLineBuf)) {
-                    s_offlineBuf.push(reinterpret_cast<const uint8_t*>(s_offlineLineBuf), static_cast<uint16_t>(n));
+                const int n = snprintf(offlineLineBuf, sizeof(offlineLineBuf), "%s,device=besp-demo %s", INFLUX_MEASUREMENT, lineBuf);
+                if (n > 0 && static_cast<size_t>(n) < sizeof(offlineLineBuf)) {
+                    Storage.push(reinterpret_cast<const uint8_t*>(offlineLineBuf), static_cast<uint16_t>(n));
                 }
             }
         }
@@ -134,11 +134,11 @@ void loop() {
     WifiManager::update();
     drainOfflineBufferStep();
 
-    if (s_fluxTimer.isReady() && WifiManager::isConnected() && InfluxClient::isReady()) {
+    if (fluxTimer.isReady() && WifiManager::isConnected() && InfluxClient::isReady()) {
         static constexpr char FLUX_QUERY[] = "from(bucket:\"my-bucket\") |> range(start:-5m) |> filter(fn:(r) => r._measurement == \"commands\") |> last()";
-        if (InfluxClient::queryFlux(FLUX_QUERY, s_csvBuf, sizeof(s_csvBuf))) {
+        if (InfluxClient::queryFlux(FLUX_QUERY, csvBuf, sizeof(csvBuf))) {
             char cmdVal[32];
-            if (InfluxClient::parseFluxValue(s_csvBuf, "reset_system", cmdVal, sizeof(cmdVal))) {
+            if (InfluxClient::parseFluxValue(csvBuf, "reset_system", cmdVal, sizeof(cmdVal))) {
                 Log::info("APP", F("Flux command reset_system=%s"), cmdVal);
             }
         }

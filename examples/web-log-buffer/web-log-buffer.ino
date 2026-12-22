@@ -19,14 +19,14 @@
     using DemoWebServer = ESP8266WebServer;
 #endif
 
-static DemoWebServer s_server(80);
-static NonBlockingTimer s_heartbeatTimer(3000U);
-static char s_logRespBuf[2048] = "";
+static DemoWebServer Server(80);
+static NonBlockingTimer heartbeatTimer(3000U);
+static char logRespBuf[2048] = "";
 
 static void handleApiLogs() {
-    Log::copyBuffer(s_logRespBuf, sizeof(s_logRespBuf));
-    s_server.sendHeader(F("Cache-Control"), F("no-store"));
-    s_server.send(200, "text/plain; charset=utf-8", s_logRespBuf);
+    Log::copyBuffer(logRespBuf, sizeof(logRespBuf));
+    Server.sendHeader(F("Cache-Control"), F("no-store"));
+    Server.send(200, "text/plain; charset=utf-8", logRespBuf);
 }
 
 static void handleRoot() {
@@ -35,7 +35,7 @@ static void handleRoot() {
         "<h3>BespLib Live Logs</h3><pre id='out'>Loading...</pre>"
         "<script>setInterval(()=>fetch('/api/logs').then(r=>r.text()).then(t=>out.textContent=t),1500);</script>"
         "</body></html>";
-    s_server.send_P(200, PSTR("text/html; charset=utf-8"), HTML);
+    Server.send_P(200, PSTR("text/html; charset=utf-8"), HTML);
 }
 
 void setup() {
@@ -49,20 +49,20 @@ void setup() {
     wifiCfg.apPass = "12345678";
     WifiManager::init(wifiCfg);
 
-    s_server.on("/", HTTP_GET, handleRoot);
-    s_server.on("/api/logs", HTTP_GET, handleApiLogs);
-    s_server.begin();
+    Server.on("/", HTTP_GET, handleRoot);
+    Server.on("/api/logs", HTTP_GET, handleApiLogs);
+    Server.begin();
 
-    s_heartbeatTimer.reset();
+    heartbeatTimer.reset();
     Log::info("WEB", F("Open http://192.168.4.1/ or /api/logs"));
 }
 
 void loop() {
     Watchdog::feed();
     WifiManager::update();
-    s_server.handleClient();
+    Server.handleClient();
 
-    if (s_heartbeatTimer.isReady()) {
+    if (heartbeatTimer.isReady()) {
         Log::info("DEMO", F("Heartbeat: heap=%lu B, buffered=%u lines"), static_cast<unsigned long>(Platform::getFreeHeap()), static_cast<unsigned int>(Log::getBufferedLineCount()));
     }
 }
