@@ -130,8 +130,12 @@ public:
                 s_staConnected = connectedNow;
                 if (s_staConnected) {
                     char ipBuf[16];
+                    char gwBuf[16];
+                    char dnsBuf[16];
                     formatIp(WiFi.localIP(), ipBuf, sizeof(ipBuf));
-                    Log::info("WIFI", F("STA connected, IP=%s, RSSI=%ld dBm"), ipBuf, static_cast<long>(WiFi.RSSI()));
+                    formatIp(WiFi.gatewayIP(), gwBuf, sizeof(gwBuf));
+                    formatIp(WiFi.dnsIP(), dnsBuf, sizeof(dnsBuf));
+                    Log::info("WIFI", F("STA connected, IP=%s, GW=%s, DNS=%s, CH=%ld, RSSI=%ld dBm"), ipBuf, gwBuf, dnsBuf, static_cast<long>(WiFi.channel()), static_cast<long>(WiFi.RSSI()));
                     s_reconnectTimer.reset();
                 } else {
                     Log::warn("WIFI", F("STA disconnected from %s"), s_staSsid);
@@ -152,7 +156,14 @@ public:
 
         if (!s_staConnected && !isScanRunning() && s_reconnectTimer.isReady()) {
             Log::warn("WIFI", F("STA reconnect attempt to %s"), s_staSsid);
+#if defined(ESP32)
+            // Wlaczamy rowniez WL_DISCONNECTED — inaczej ESP nie wywoluje reconnect po starcie/utracie AP
+            if (WiFi.status() != WL_CONNECTED) {
+                WiFi.reconnect();
+            }
+#else
             WiFi.begin(s_staSsid, s_staPass);
+#endif
         }
     }
 
@@ -330,6 +341,10 @@ private:
     static void startStation() {
 #if defined(ESP8266)
         WiFi.setAutoConnect(false);
+#elif defined(ESP32)
+        // Przy kilku AP o tym samym SSID (np. router + hotspot) zawsze wybiera najsilniejszy sygnal
+        WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+        WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
 #endif
         WiFi.setAutoReconnect(true);
 

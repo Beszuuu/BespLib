@@ -10,6 +10,8 @@
 
 #if defined(ESP32)
     #include <HTTPClient.h>
+    #include <WiFi.h>
+    #include <errno.h>
 #elif defined(ESP8266)
     #include <ESP8266HTTPClient.h>
 #endif
@@ -49,6 +51,9 @@ public:
     }
 
     static bool configure(const InfluxConfig& cfg) {
+        char prevUrl[sizeof(s_url)];
+        copyStr(prevUrl, sizeof(prevUrl), s_url);
+
         s_enabled     = cfg.enabled;
         s_timeoutMs   = (cfg.timeoutMs > 0U) ? cfg.timeoutMs : 3000U;
         s_inRetryWait = false;
@@ -73,8 +78,24 @@ public:
             }
         }
 
+        if (!s_enabled || strcmp(prevUrl, s_url) != 0) {
+            disconnect();
+        }
+
         rebuildEndpointsAndAuth();
         return true;
+    }
+
+    // Zamyka utrzymywane gniazdo HTTP/TLS Keep-Alive (np. przed OTA lub po utracie WiFi)
+    static void disconnect() {
+#if defined(ESP32)
+        if (s_esp32Http.connected() || s_esp32SecureClient.connected() || s_esp32PlainClient.connected()) {
+            s_esp32Http.setReuse(false);
+            s_esp32Http.end();
+            s_esp32SecureClient.stop();
+            s_esp32PlainClient.stop();
+        }
+#endif
     }
 
     static bool isReady() {
@@ -87,6 +108,10 @@ public:
 
     static bool isHttps() {
         return s_isHttps;
+    }
+
+    static bool isInRetryWait() {
+        return s_inRetryWait && !s_retryTimer.hasElapsed();
     }
 
     // Formatuje i wysyla pojedynczy punkt pomiarowy w Line Protocol (timestampMs=0 -> czas serwera)
@@ -119,15 +144,51 @@ public:
         }
 
         int32_t httpCode = 0;
+#if defined(ESP32)
+        WiFiClient& client = s_isHttps ? static_cast<WiFiClient&>(s_esp32SecureClient) : s_esp32PlainClient;
+        if (s_isHttps) {
+            configureSecureClient(s_esp32SecureClient);
+        } else {
+            configureClientTimeout(s_esp32PlainClient);
+        }
+
+        const bool wasConnected = s_esp32Http.connected();
+        const uint32_t t0       = millis();
+        httpCode                = postWriteRequest(s_esp32Http, client, lineProtocol, len, true);
+        if (httpCode < 0 && wasConnected) {
+            // Wygasle gniazdo Keep-Alive: czyste odnowienie i jednorazowa proba
+            Watchdog::feed();
+            disconnect();
+            if (s_isHttps) {
+                configureSecureClient(s_esp32SecureClient);
+            } else {
+                configureClientTimeout(s_esp32PlainClient);
+            }
+            httpCode = postWriteRequest(s_esp32Http, client, lineProtocol, len, true);
+        }
+        if (httpCode < 0) {
+            const uint32_t elapsedMs = millis() - t0;
+            const int errNo          = errno;
+            if (s_isHttps) {
+                char sslErr[64]   = "";
+                const int sslCode = s_esp32SecureClient.lastError(sslErr, sizeof(sslErr));
+                Log::warn("INFLUX", "TLS write error: ssl=%d (%s), dt=%lu ms, errno=%d, rssi=%ld dBm, heap=%lu B, maxBlk=%lu B", sslCode, sslErr, static_cast<unsigned long>(elapsedMs), errNo, static_cast<long>(WiFi.RSSI()), static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(ESP.getMaxAllocHeap()));
+            }
+            disconnect();
+        }
+#else
         if (s_isHttps) {
             WiFiClientSecure secureClient;
+            HTTPClient http;
             configureSecureClient(secureClient);
-            httpCode = postWriteRequest(secureClient, lineProtocol, len);
+            httpCode = postWriteRequest(http, secureClient, lineProtocol, len, false);
         } else {
             WiFiClient plainClient;
+            HTTPClient http;
             configureClientTimeout(plainClient);
-            httpCode = postWriteRequest(plainClient, lineProtocol, len);
+            httpCode = postWriteRequest(http, plainClient, lineProtocol, len, false);
         }
+#endif
 
         if (httpCode == 204) {
             s_inRetryWait = false;
@@ -150,15 +211,50 @@ public:
         int32_t httpCode = 0;
         bool ok          = false;
 
+#if defined(ESP32)
+        WiFiClient& client = s_isHttps ? static_cast<WiFiClient&>(s_esp32SecureClient) : s_esp32PlainClient;
+        if (s_isHttps) {
+            configureSecureClient(s_esp32SecureClient);
+        } else {
+            configureClientTimeout(s_esp32PlainClient);
+        }
+
+        const bool wasConnected = s_esp32Http.connected();
+        const uint32_t t0       = millis();
+        ok                      = postFluxRequest(s_esp32Http, client, fluxQuery, outCsvBuf, outBufSize, httpCode, true);
+        if (!ok && httpCode < 0 && wasConnected) {
+            Watchdog::feed();
+            disconnect();
+            if (s_isHttps) {
+                configureSecureClient(s_esp32SecureClient);
+            } else {
+                configureClientTimeout(s_esp32PlainClient);
+            }
+            ok = postFluxRequest(s_esp32Http, client, fluxQuery, outCsvBuf, outBufSize, httpCode, true);
+        }
+        if (!ok && httpCode < 0) {
+            const uint32_t elapsedMs = millis() - t0;
+            const int errNo          = errno;
+            if (s_isHttps) {
+                char sslErr[64]   = "";
+                const int sslCode = s_esp32SecureClient.lastError(sslErr, sizeof(sslErr));
+                Log::warn("INFLUX", "TLS flux error: ssl=%d (%s), dt=%lu ms, errno=%d, heap=%lu B, maxBlk=%lu B", sslCode, sslErr, static_cast<unsigned long>(elapsedMs), errNo, static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(ESP.getMaxAllocHeap()));
+            }
+            disconnect();
+        }
+#else
         if (s_isHttps) {
             WiFiClientSecure secureClient;
+            HTTPClient http;
             configureSecureClient(secureClient);
-            ok = postFluxRequest(secureClient, fluxQuery, outCsvBuf, outBufSize, httpCode);
+            ok = postFluxRequest(http, secureClient, fluxQuery, outCsvBuf, outBufSize, httpCode, false);
         } else {
             WiFiClient plainClient;
+            HTTPClient http;
             configureClientTimeout(plainClient);
-            ok = postFluxRequest(plainClient, fluxQuery, outCsvBuf, outBufSize, httpCode);
+            ok = postFluxRequest(http, plainClient, fluxQuery, outCsvBuf, outBufSize, httpCode, false);
         }
+#endif
 
         if (!ok) {
             Log::warn("INFLUX", F("Flux query failed, HTTP=%ld"), static_cast<long>(httpCode));
@@ -232,6 +328,11 @@ private:
     static inline char s_authHeader[160]     = "";
     static inline char s_payloadBuf[384]     = "";
     static inline NonBlockingTimer s_retryTimer{10000U};
+#if defined(ESP32)
+    static inline WiFiClientSecure s_esp32SecureClient{};
+    static inline WiFiClient s_esp32PlainClient{};
+    static inline HTTPClient s_esp32Http{};
+#endif
 
     class FixedBufferStream : public Stream {
     public:
@@ -297,19 +398,76 @@ private:
     static void configureSecureClient(WiFiClientSecure& client) {
         client.setInsecure();
 #if defined(ESP32)
-        uint32_t timeoutSec = (s_timeoutMs + 999U) / 1000U;
-        client.setHandshakeTimeout((timeoutSec > 0U) ? timeoutSec : 1U);
+        // Minimum 12 s na jednorazowy handshake TLS (slabe WiFi + BLE); kolejne wysylki ida przez Keep-Alive (~150 ms)
+        uint32_t handshakeSec = (s_timeoutMs + 999U) / 1000U;
+        if (handshakeSec < 12U) {
+            handshakeSec = 12U;
+        }
+        client.setHandshakeTimeout(handshakeSec);
 #endif
         configureClientTimeout(client);
     }
 
-    static int32_t postWriteRequest(WiFiClient& client, const char* lineProtocol, size_t len) {
-        HTTPClient http;
+    static size_t buildFluxJsonBody(const char* fluxQuery, char* dst, size_t dstSize) {
+        static constexpr char PREFIX[] = "{\"type\":\"flux\",\"query\":\"";
+        static constexpr char SUFFIX[] = "\",\"dialect\":{\"annotations\":[\"datatype\"],\"dateTimeFormat\":\"RFC3339\",\"header\":true,\"delimiter\":\",\",\"commentPrefix\":\"#\"}}";
+        const size_t prefixLen         = sizeof(PREFIX) - 1U;
+        const size_t suffixLen         = sizeof(SUFFIX) - 1U;
+
+        if (dst == nullptr || dstSize <= (prefixLen + suffixLen + 2U)) {
+            return 0U;
+        }
+
+        memcpy(dst, PREFIX, prefixLen);
+        size_t pos = prefixLen;
+
+        for (const char* p = fluxQuery; *p != '\0'; ++p) {
+            const char c = *p;
+            if (c == '"' || c == '\\') {
+                if ((pos + 2U + suffixLen) >= dstSize) {
+                    return 0U;
+                }
+                dst[pos++] = '\\';
+                dst[pos++] = c;
+            } else if (c == '\n' || c == '\r' || c == '\t') {
+                if ((pos + 2U + suffixLen) >= dstSize) {
+                    return 0U;
+                }
+                dst[pos++] = '\\';
+                dst[pos++] = (c == '\n') ? 'n' : ((c == '\r') ? 'r' : 't');
+            } else {
+                if ((pos + 1U + suffixLen) >= dstSize) {
+                    return 0U;
+                }
+                dst[pos++] = c;
+            }
+        }
+
+        memcpy(dst + pos, SUFFIX, suffixLen);
+        pos += suffixLen;
+        dst[pos] = '\0';
+        return pos;
+    }
+
+    static void logHttpErrorBody(HTTPClient& http, int32_t httpCode) {
+        if (httpCode < 400) {
+            return;
+        }
+        char errBody[128] = "";
+        FixedBufferStream errSink(errBody, sizeof(errBody));
+        http.writeToStream(&errSink);
+        if (errBody[0] != '\0') {
+            Log::warn("INFLUX", F("HTTP %ld response: %s"), static_cast<long>(httpCode), errBody);
+        }
+    }
+
+    static int32_t postWriteRequest(HTTPClient& http, WiFiClient& client, const char* lineProtocol, size_t len, bool keepAlive) {
         http.setTimeout(static_cast<uint16_t>(s_timeoutMs));
 #if defined(ESP32)
         http.setConnectTimeout(static_cast<int32_t>(s_timeoutMs));
 #endif
-        http.setReuse(false);
+        http.setReuse(keepAlive);
+        http.setUserAgent(F("influxdb-client-arduino/3.13.2"));
 
         if (!http.begin(client, String(s_writeUrl))) {
             return -1;
@@ -319,30 +477,44 @@ private:
         http.addHeader(F("Content-Type"), F("text/plain"));
 
         const int32_t httpCode = static_cast<int32_t>(http.POST(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(lineProtocol)), len));
+        if (httpCode >= 400) {
+            logHttpErrorBody(http, httpCode);
+        }
         http.end();
         return httpCode;
     }
 
-    static bool postFluxRequest(WiFiClient& client, const char* fluxQuery, char* outCsvBuf, size_t outBufSize, int32_t& outHttpCode) {
-        HTTPClient http;
-        http.setTimeout(static_cast<uint16_t>(s_timeoutMs));
-#if defined(ESP32)
-        http.setConnectTimeout(static_cast<int32_t>(s_timeoutMs));
-#endif
-        http.setReuse(false);
-
-        if (!http.begin(client, String(s_queryUrl))) {
+    static bool postFluxRequest(HTTPClient& http, WiFiClient& client, const char* fluxQuery, char* outCsvBuf, size_t outBufSize, int32_t& outHttpCode, bool keepAlive) {
+        // Format JSON + dialect (100% zgodny z InfluxDBClient, bez alokacji String — wykorzystuje outCsvBuf przed odbiorem)
+        const size_t jsonLen = buildFluxJsonBody(fluxQuery, outCsvBuf, outBufSize);
+        if (jsonLen == 0U) {
             outHttpCode = -1;
             return false;
         }
 
+        http.setTimeout(static_cast<uint16_t>(s_timeoutMs));
+#if defined(ESP32)
+        http.setConnectTimeout(static_cast<int32_t>(s_timeoutMs));
+#endif
+        http.setReuse(keepAlive);
+        http.setUserAgent(F("influxdb-client-arduino/3.13.2"));
+
+        if (!http.begin(client, String(s_queryUrl))) {
+            outCsvBuf[0] = '\0';
+            outHttpCode  = -1;
+            return false;
+        }
+
         http.addHeader(F("Authorization"), s_authHeader);
-        http.addHeader(F("Content-Type"), F("application/vnd.flux"));
+        http.addHeader(F("Content-Type"), F("application/json"));
         http.addHeader(F("Accept"), F("application/csv"));
 
-        const size_t queryLen = strlen(fluxQuery);
-        outHttpCode           = static_cast<int32_t>(http.POST(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(fluxQuery)), queryLen));
+        outHttpCode = static_cast<int32_t>(http.POST(reinterpret_cast<uint8_t*>(outCsvBuf), jsonLen));
         if (outHttpCode != 200) {
+            if (outHttpCode >= 400) {
+                logHttpErrorBody(http, outHttpCode);
+            }
+            outCsvBuf[0] = '\0';
             http.end();
             return false;
         }
