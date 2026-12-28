@@ -155,8 +155,9 @@ public:
         const bool wasConnected = s_esp32Http.connected();
         const uint32_t t0       = millis();
         httpCode                = postWriteRequest(s_esp32Http, client, lineProtocol, len, true);
-        if (httpCode < 0 && wasConnected) {
-            // Wygasle gniazdo Keep-Alive: czyste odnowienie i jednorazowa proba
+        if (httpCode < 0 && wasConnected && (millis() - t0) < 2500U) {
+            // Szybki blad wygaslego gniazda Keep-Alive (FIN/RST) — czyste odnowienie i jednorazowy retry;
+            // przy dlugim timeoutcie (>2.5 s) nie blokujemy Core 0 drugim wiszeniem
             Watchdog::feed();
             disconnect();
             if (s_isHttps) {
@@ -222,7 +223,7 @@ public:
         const bool wasConnected = s_esp32Http.connected();
         const uint32_t t0       = millis();
         ok                      = postFluxRequest(s_esp32Http, client, fluxQuery, outCsvBuf, outBufSize, httpCode, true);
-        if (!ok && httpCode < 0 && wasConnected) {
+        if (!ok && httpCode < 0 && wasConnected && (millis() - t0) < 2500U) {
             Watchdog::feed();
             disconnect();
             if (s_isHttps) {
