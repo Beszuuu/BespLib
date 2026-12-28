@@ -4,68 +4,63 @@
 #include <LittleFS.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "../../crc16.h"
 #include "../../log.h"
 #include "../../platform.h"
 
-// BespLib — Warstwa 1 (opt-in): Binarny bufor kolowy LittleFS (Single-File Ring Buffer)
+// BespLib — Warstwa 1 (opt-in): Segmentowany binarny bufor kolowy LittleFS (Append-Only Ring Buffer)
 // Format ramki: [uint16_t len][uint8_t payload[len]][uint16_t crc16]
+// Zamiast nadpisywac offset 0 duzego pliku (co w LittleFS CTZ wymusza CoW calego pliku i trwa ~1.5 s),
+// dane dopisywane sa wylacznie na koniec malych plikow-segmentow (.00..15), a 28-bajtowy indeks lezy w osobnym pliku .idx (~5 ms/zapis).
 class RingStorage {
 public:
     bool init(const char* filePath, uint32_t maxFileBytes, bool restoreOnBoot = true, uint32_t minFreeHeapBytes = 8192U) {
         m_isReady          = false;
         m_minFreeHeapBytes = minFreeHeapBytes;
 
-        if (filePath == nullptr || filePath[0] == '\0' || maxFileBytes < (DATA_START + FRAME_OVERHEAD + 16U)) {
+        if (filePath == nullptr || filePath[0] == '\0' || maxFileBytes < 1024U) {
             Log::error("STORAGE", F("Invalid init parameters (maxBytes=%lu)"), static_cast<unsigned long>(maxFileBytes));
             return false;
         }
 
-        strncpy(m_filePath, filePath, sizeof(m_filePath) - 1U);
-        m_filePath[sizeof(m_filePath) - 1U] = '\0';
+        const uint16_t numSegs = chooseSegmentCount(maxFileBytes);
+        const uint32_t segSize = maxFileBytes / static_cast<uint32_t>(numSegs);
+        if (segSize < (FRAME_OVERHEAD + 16U)) {
+            Log::error("STORAGE", F("Segment too small (maxBytes=%lu, segs=%u)"), static_cast<unsigned long>(maxFileBytes), static_cast<unsigned int>(numSegs));
+            return false;
+        }
+
+        strncpy(m_basePath, filePath, sizeof(m_basePath) - 1U);
+        m_basePath[sizeof(m_basePath) - 1U] = '\0';
+        snprintf(m_idxPath, sizeof(m_idxPath), "%.38s.idx", m_basePath);
+        m_segMaxBytes = segSize;
 
         if (!ensureFsMounted()) {
             Log::error("STORAGE", F("LittleFS mount failed"));
             return false;
         }
 
+        // Usun ewentualny stary jednoplikowy bufor BUF2 z wczesniejszych wersji, aby natychmiast odzyskac bloki Flash
+        if (LittleFS.exists(m_basePath)) {
+            LittleFS.remove(m_basePath);
+            Log::info("STORAGE", F("Removed legacy single-file buffer %s"), m_basePath);
+        }
+
         bool restored = false;
-        if (restoreOnBoot && LittleFS.exists(m_filePath)) {
-            File file = LittleFS.open(m_filePath, "r+");
-            if (file) {
-                if (loadAndValidateHeader(file, maxFileBytes)) {
-                    restored = true;
-                    Log::info("STORAGE", F("Restored %s (count=%lu, head=%lu, tail=%lu)"), m_filePath, static_cast<unsigned long>(m_header.count), static_cast<unsigned long>(m_header.head), static_cast<unsigned long>(m_header.tail));
-                } else {
-                    Log::warn("STORAGE", F("Corrupted header in %s, resetting buffer"), m_filePath);
-                }
-                file.close();
-            }
+        if (restoreOnBoot && loadAndValidateIndex(maxFileBytes, numSegs)) {
+            restored = true;
+            Log::info("STORAGE", F("Restored %s (count=%lu, rSeg=%u, wSeg=%u)"), m_basePath, static_cast<unsigned long>(m_index.count), static_cast<unsigned int>(m_index.readSeg), static_cast<unsigned int>(m_index.writeSeg));
         }
 
         if (!restored) {
-            m_header.magic    = HEADER_MAGIC;
-            m_header.maxBytes = maxFileBytes;
-            m_header.head     = DATA_START;
-            m_header.tail     = DATA_START;
-            m_header.count    = 0U;
-            m_header.reserved = 0U;
-
-            File file = LittleFS.open(m_filePath, "w+");
-            if (!file) {
-                Log::error("STORAGE", F("Failed to create %s"), m_filePath);
+            if (!resetAll(maxFileBytes, numSegs)) {
+                Log::error("STORAGE", F("Failed to initialize segmented buffer %s"), m_basePath);
                 return false;
             }
-
-            if (!writeHeader(file)) {
-                file.close();
-                Log::error("STORAGE", F("Failed to write header to %s"), m_filePath);
-                return false;
-            }
-            file.close();
-            Log::info("STORAGE", F("Initialized clean buffer %s (max=%lu B)"), m_filePath, static_cast<unsigned long>(maxFileBytes));
+            Log::info("STORAGE", F("Initialized clean buffer %s (max=%lu B, %u x %lu B)"), m_basePath, static_cast<unsigned long>(maxFileBytes), static_cast<unsigned int>(numSegs), static_cast<unsigned long>(m_segMaxBytes));
         }
 
         m_isReady = true;
@@ -83,172 +78,202 @@ public:
         }
 
         const uint32_t frameSize = FRAME_OVERHEAD + static_cast<uint32_t>(len);
-        if (frameSize > (m_header.maxBytes - DATA_START)) {
-            Log::error("STORAGE", F("Frame too large (%lu B)"), static_cast<unsigned long>(frameSize));
+        if (frameSize > m_segMaxBytes) {
+            Log::error("STORAGE", F("Frame too large (%lu B > seg %lu B)"), static_cast<unsigned long>(frameSize), static_cast<unsigned long>(m_segMaxBytes));
             return false;
         }
 
-        File file = LittleFS.open(m_filePath, "r+");
-        if (!file) {
-            Log::error("STORAGE", F("Failed to open %s for push"), m_filePath);
-            return false;
+        // Jesli ramka nie miesci sie w biezacym segmencie, przejdz na nastepny segment (z drop-oldest w razie potrzeby)
+        if ((m_index.writeOffset + frameSize) > m_segMaxBytes) {
+            if (!rotateWriteSegment()) {
+                return false;
+            }
         }
 
-        // Zawiniecie na poczatek przestrzeni roboczej, gdy ramka nie miesci sie na koncu pliku
-        if (m_header.head + frameSize > m_header.maxBytes) {
-            while (m_header.count > 0U && m_header.tail >= m_header.head) {
-                if (!dropOldestFrame(file)) {
-                    resetLocked(file);
-                    break;
+        char segPath[48];
+        makeSegPath(m_index.writeSeg, segPath, sizeof(segPath));
+
+        // Ochrona po zaniku zasilania: jesli plik segmentu nie istnieje lub ma inny rozmiar niz writeOffset, otworz czysty nastepny segment
+        if (m_index.writeOffset > 0U) {
+            File checkFile          = LittleFS.open(segPath, "r");
+            const bool sizeMismatch = (!checkFile || static_cast<uint32_t>(checkFile.size()) != m_index.writeOffset);
+            if (checkFile) {
+                checkFile.close();
+            }
+            if (sizeMismatch) {
+                if (!rotateWriteSegment()) {
+                    return false;
                 }
-            }
-
-            if (m_header.count > 0U && (m_header.maxBytes - m_header.head) >= sizeof(uint16_t)) {
-                uint16_t sentinel = WRAP_SENTINEL;
-                file.seek(m_header.head, SeekSet);
-                file.write(reinterpret_cast<const uint8_t*>(&sentinel), sizeof(sentinel));
-            }
-
-            m_header.head = DATA_START;
-            if (m_header.count == 0U) {
-                m_header.tail = DATA_START;
+                makeSegPath(m_index.writeSeg, segPath, sizeof(segPath));
             }
         }
 
-        // Drop-oldest: zwolnij miejsce, jesli nowy zapis nachodzi na tail
-        while (m_header.count > 0U && m_header.tail >= m_header.head && m_header.tail < (m_header.head + frameSize)) {
-            if (!dropOldestFrame(file)) {
-                resetLocked(file);
-                break;
-            }
-        }
-
-        if (m_header.count == 0U) {
-            m_header.head = DATA_START;
-            m_header.tail = DATA_START;
+        const char* mode = (m_index.writeOffset == 0U) ? "w" : "a";
+        File file        = LittleFS.open(segPath, mode);
+        if (!file) {
+            Log::error("STORAGE", F("Failed to open %s for push"), segPath);
+            return false;
         }
 
         const uint16_t payloadCrc = Crc16::calculate(data, len);
-        file.seek(m_header.head, SeekSet);
-
-        size_t written = 0U;
+        size_t written            = 0U;
         written += file.write(reinterpret_cast<const uint8_t*>(&len), sizeof(len));
         written += file.write(data, len);
         written += file.write(reinterpret_cast<const uint8_t*>(&payloadCrc), sizeof(payloadCrc));
+        file.flush();
+        file.close();
 
         if (written != frameSize) {
-            file.close();
             Log::error("STORAGE", F("Incomplete frame write (%u / %lu B)"), static_cast<unsigned int>(written), static_cast<unsigned long>(frameSize));
             return false;
         }
 
-        m_header.head += frameSize;
-        ++m_header.count;
-
-        // Jesli za nowa ramka zostalo mniej niz FRAME_OVERHEAD bajtow, jawnie zawin head (z zachowaniem spójnosci tail)
-        if ((m_header.head + FRAME_OVERHEAD) > m_header.maxBytes) {
-            while (m_header.count > 0U && m_header.tail >= m_header.head) {
-                if (!dropOldestFrame(file)) {
-                    resetLocked(file);
-                    break;
-                }
-            }
-            if (m_header.count > 0U && (m_header.maxBytes - m_header.head) >= sizeof(uint16_t)) {
-                uint16_t sentinel = WRAP_SENTINEL;
-                file.seek(m_header.head, SeekSet);
-                file.write(reinterpret_cast<const uint8_t*>(&sentinel), sizeof(sentinel));
-            }
-            m_header.head = DATA_START;
-            if (m_header.count == 0U) {
-                m_header.tail = DATA_START;
-            }
-        }
-
-        bool ok = writeHeader(file);
-        file.close();
-        return ok;
+        m_index.writeOffset += frameSize;
+        ++m_index.count;
+        return writeIndex();
     }
 
     bool peek(uint8_t* outBuf, uint16_t outBufSize, uint16_t& outLen) {
         outLen = 0U;
-        if (!m_isReady || m_header.count == 0U || outBuf == nullptr || outBufSize == 0U) {
+        if (!m_isReady || m_index.count == 0U || outBuf == nullptr || outBufSize == 0U) {
             return false;
         }
 
-        File file = LittleFS.open(m_filePath, "r+");
-        if (!file) {
-            Log::error("STORAGE", F("Failed to open %s for peek"), m_filePath);
-            return false;
-        }
+        for (uint16_t hop = 0U; hop < m_index.numSegments; ++hop) {
+            char segPath[48];
+            makeSegPath(m_index.readSeg, segPath, sizeof(segPath));
 
-        uint32_t readPos = m_header.tail;
-        uint16_t len     = 0U;
-        if (!locateFrame(file, readPos, len)) {
-            Log::warn("STORAGE", F("Corrupted frame at tail=%lu, resetting buffer"), static_cast<unsigned long>(m_header.tail));
-            resetLocked(file);
-            file.close();
-            return false;
-        }
-
-        if (len > outBufSize) {
-            file.close();
-            Log::error("STORAGE", F("Peek buffer too small (%u < %u B)"), static_cast<unsigned int>(outBufSize), static_cast<unsigned int>(len));
-            return false;
-        }
-
-        file.seek(readPos + sizeof(uint16_t), SeekSet);
-        size_t payloadRead = file.read(outBuf, len);
-
-        uint8_t crcRaw[sizeof(uint16_t)];
-        size_t crcRead = file.read(crcRaw, sizeof(crcRaw));
-
-        if (payloadRead != len || crcRead != sizeof(crcRaw)) {
-            Log::warn("STORAGE", F("Truncated frame at tail=%lu, resetting buffer"), static_cast<unsigned long>(readPos));
-            resetLocked(file);
-            file.close();
-            return false;
-        }
-
-        uint16_t storedCrc = 0U;
-        memcpy(&storedCrc, crcRaw, sizeof(storedCrc));
-        const uint16_t calcCrc = Crc16::calculate(outBuf, len);
-
-        if (calcCrc != storedCrc) {
-            Log::warn("STORAGE", F("Frame CRC mismatch (stored=0x%04X, calc=0x%04X), dropping frame"), storedCrc, calcCrc);
-            if (!dropOldestFrame(file)) {
-                resetLocked(file);
-            } else {
-                writeHeader(file);
+            File file = LittleFS.open(segPath, "r");
+            if (!file) {
+                if (m_index.readSeg != m_index.writeSeg) {
+                    advanceReadSegment(false);
+                    continue;
+                }
+                Log::warn("STORAGE", F("Missing active segment %s, resetting buffer"), segPath);
+                resetAll(m_index.maxBytes, m_index.numSegments);
+                return false;
             }
+
+            const uint32_t fileSize = static_cast<uint32_t>(file.size());
+            if ((m_index.readOffset + FRAME_OVERHEAD) > fileSize) {
+                file.close();
+                if (m_index.readSeg != m_index.writeSeg) {
+                    advanceReadSegment(true);
+                    continue;
+                }
+                Log::warn("STORAGE", F("Unexpected EOF at %s (off=%lu, size=%lu), resetting buffer"), segPath, static_cast<unsigned long>(m_index.readOffset), static_cast<unsigned long>(fileSize));
+                resetAll(m_index.maxBytes, m_index.numSegments);
+                return false;
+            }
+
+            file.seek(m_index.readOffset, SeekSet);
+            uint8_t lenRaw[sizeof(uint16_t)];
+            if (file.read(lenRaw, sizeof(lenRaw)) != sizeof(lenRaw)) {
+                file.close();
+                resetAll(m_index.maxBytes, m_index.numSegments);
+                return false;
+            }
+
+            uint16_t len = 0U;
+            memcpy(&len, lenRaw, sizeof(len));
+            if (len == 0U || (m_index.readOffset + FRAME_OVERHEAD + static_cast<uint32_t>(len)) > fileSize) {
+                file.close();
+                Log::warn("STORAGE", F("Corrupted frame len=%u in %s, dropping segment"), static_cast<unsigned int>(len), segPath);
+                if (m_index.readSeg != m_index.writeSeg) {
+                    dropReadSegment();
+                    continue;
+                }
+                resetAll(m_index.maxBytes, m_index.numSegments);
+                return false;
+            }
+
+            if (len > outBufSize) {
+                file.close();
+                Log::error("STORAGE", F("Peek buffer too small (%u < %u B)"), static_cast<unsigned int>(outBufSize), static_cast<unsigned int>(len));
+                return false;
+            }
+
+            const size_t payloadRead = file.read(outBuf, len);
+            uint8_t crcRaw[sizeof(uint16_t)];
+            const size_t crcRead = file.read(crcRaw, sizeof(crcRaw));
             file.close();
-            return false;
+
+            if (payloadRead != len || crcRead != sizeof(crcRaw)) {
+                Log::warn("STORAGE", F("Truncated frame in %s, resetting buffer"), segPath);
+                resetAll(m_index.maxBytes, m_index.numSegments);
+                return false;
+            }
+
+            uint16_t storedCrc = 0U;
+            memcpy(&storedCrc, crcRaw, sizeof(storedCrc));
+            const uint16_t calcCrc = Crc16::calculate(outBuf, len);
+            if (calcCrc != storedCrc) {
+                Log::warn("STORAGE", F("Frame CRC mismatch (stored=0x%04X, calc=0x%04X), dropping frame"), storedCrc, calcCrc);
+                pop();
+                return false;
+            }
+
+            outLen = len;
+            return true;
         }
 
-        file.close();
-        outLen = len;
-        return true;
+        return false;
     }
 
     bool pop() {
-        if (!m_isReady || m_header.count == 0U) {
+        if (!m_isReady || m_index.count == 0U) {
             return false;
         }
 
-        File file = LittleFS.open(m_filePath, "r+");
+        char segPath[48];
+        makeSegPath(m_index.readSeg, segPath, sizeof(segPath));
+
+        File file = LittleFS.open(segPath, "r");
         if (!file) {
-            Log::error("STORAGE", F("Failed to open %s for pop"), m_filePath);
+            if (m_index.readSeg != m_index.writeSeg) {
+                advanceReadSegment(false);
+                return true;
+            }
+            resetAll(m_index.maxBytes, m_index.numSegments);
             return false;
         }
 
-        if (!dropOldestFrame(file)) {
-            resetLocked(file);
-            file.close();
-            return false;
-        }
+        const uint32_t fileSize = static_cast<uint32_t>(file.size());
+        uint32_t nextOffset     = fileSize;
 
-        bool ok = writeHeader(file);
+        if ((m_index.readOffset + FRAME_OVERHEAD) <= fileSize) {
+            file.seek(m_index.readOffset, SeekSet);
+            uint8_t lenRaw[sizeof(uint16_t)];
+            if (file.read(lenRaw, sizeof(lenRaw)) == sizeof(lenRaw)) {
+                uint16_t len = 0U;
+                memcpy(&len, lenRaw, sizeof(len));
+                if (len > 0U && (m_index.readOffset + FRAME_OVERHEAD + static_cast<uint32_t>(len)) <= fileSize) {
+                    nextOffset = m_index.readOffset + FRAME_OVERHEAD + static_cast<uint32_t>(len);
+                }
+            }
+        }
         file.close();
-        return ok;
+
+        --m_index.count;
+        if (m_index.count == 0U) {
+            // Bufor calkowicie pusty: natychmiast usun ostatni segment i wyzeruj indeks
+            LittleFS.remove(segPath);
+            m_index.readSeg     = 0U;
+            m_index.writeSeg    = 0U;
+            m_index.readOffset  = 0U;
+            m_index.writeOffset = 0U;
+            return writeIndex();
+        }
+
+        if (nextOffset >= fileSize && m_index.readSeg != m_index.writeSeg) {
+            LittleFS.remove(segPath);
+            m_index.readSeg    = static_cast<uint16_t>((m_index.readSeg + 1U) % m_index.numSegments);
+            m_index.readOffset = 0U;
+            return writeIndex();
+        }
+
+        m_index.readOffset = nextOffset;
+        return writeIndex();
     }
 
     bool pop(uint8_t* outBuf, uint16_t outBufSize, uint16_t& outLen) {
@@ -262,27 +287,17 @@ public:
         if (!m_isReady) {
             return false;
         }
-
-        File file = LittleFS.open(m_filePath, "r+");
-        if (!file) {
-            file = LittleFS.open(m_filePath, "w+");
-        }
-        if (!file) {
-            return false;
-        }
-
-        bool ok = resetLocked(file);
-        file.close();
-        Log::info("STORAGE", F("Buffer %s cleared"), m_filePath);
+        const bool ok = resetAll(m_index.maxBytes, m_index.numSegments);
+        Log::info("STORAGE", F("Buffer %s cleared"), m_basePath);
         return ok;
     }
 
     uint32_t getCount() const {
-        return m_header.count;
+        return m_index.count;
     }
 
     bool isEmpty() const {
-        return m_header.count == 0U;
+        return m_index.count == 0U;
     }
 
     bool isReady() const {
@@ -290,31 +305,44 @@ public:
     }
 
     uint32_t getMaxBytes() const {
-        return m_header.maxBytes;
+        return m_index.maxBytes;
     }
 
 private:
-    struct RingHeader {
+    struct RingIndex {
         uint32_t magic;
         uint32_t maxBytes;
-        uint32_t head;
-        uint32_t tail;
+        uint32_t readOffset;
+        uint32_t writeOffset;
         uint32_t count;
+        uint16_t readSeg;
+        uint16_t writeSeg;
+        uint16_t numSegments;
         uint16_t crc16;
-        uint16_t reserved;
     };
 
-    static constexpr uint32_t HEADER_MAGIC   = 0x42554632U; // "BUF2"
-    static constexpr uint32_t DATA_START     = sizeof(RingHeader);
+    static constexpr uint32_t INDEX_MAGIC    = 0x42554633U; // "BUF3"
     static constexpr uint32_t FRAME_OVERHEAD = sizeof(uint16_t) + sizeof(uint16_t);
-    static constexpr uint16_t WRAP_SENTINEL  = 0x0000U;
+    static constexpr uint16_t MAX_SEGMENTS   = 16U;
 
     static inline bool s_fsMounted = false;
 
-    char m_filePath[48]         = "";
-    RingHeader m_header         = {};
+    char m_basePath[40]         = "";
+    char m_idxPath[48]          = "";
+    RingIndex m_index           = {};
+    uint32_t m_segMaxBytes      = 0U;
     uint32_t m_minFreeHeapBytes = 8192U;
     bool m_isReady              = false;
+
+    static uint16_t chooseSegmentCount(uint32_t maxFileBytes) {
+        if (maxFileBytes >= 65536U) {
+            return 16U;
+        }
+        if (maxFileBytes >= 16384U) {
+            return 8U;
+        }
+        return 4U;
+    }
 
     static bool ensureFsMounted() {
         if (s_fsMounted) {
@@ -330,122 +358,165 @@ private:
         return s_fsMounted;
     }
 
-    static uint16_t computeHeaderCrc(const RingHeader& hdr) {
-        RingHeader copy = hdr;
-        copy.crc16      = 0U;
-        copy.reserved   = 0U;
+    void makeSegPath(uint16_t segId, char* outBuf, size_t outSize) const {
+        snprintf(outBuf, outSize, "%.38s.%02u", m_basePath, static_cast<unsigned int>(segId));
+    }
+
+    static uint16_t computeIndexCrc(const RingIndex& idx) {
+        RingIndex copy = idx;
+        copy.crc16     = 0U;
         return Crc16::calculate(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
     }
 
-    bool writeHeader(File& file) {
-        m_header.reserved = 0U;
-        m_header.crc16    = computeHeaderCrc(m_header);
+    bool writeIndex() {
+        m_index.crc16 = computeIndexCrc(m_index);
 
-        uint8_t raw[sizeof(RingHeader)];
-        memcpy(raw, &m_header, sizeof(RingHeader));
+        uint8_t raw[sizeof(RingIndex)];
+        memcpy(raw, &m_index, sizeof(RingIndex));
 
-        file.seek(0U, SeekSet);
-        size_t written = file.write(raw, sizeof(raw));
+        File file = LittleFS.open(m_idxPath, "w");
+        if (!file) {
+            Log::error("STORAGE", F("Failed to open %s for write"), m_idxPath);
+            return false;
+        }
+        const size_t written = file.write(raw, sizeof(raw));
         file.flush();
-        return written == sizeof(raw);
+        file.close();
+        return (written == sizeof(raw));
     }
 
-    bool loadAndValidateHeader(File& file, uint32_t expectedMaxBytes) {
-        uint8_t raw[sizeof(RingHeader)];
-        file.seek(0U, SeekSet);
-        if (file.read(raw, sizeof(raw)) != sizeof(raw)) {
+    bool loadAndValidateIndex(uint32_t expectedMaxBytes, uint16_t expectedNumSegs) {
+        if (!LittleFS.exists(m_idxPath)) {
             return false;
         }
 
-        RingHeader hdr;
-        memcpy(&hdr, raw, sizeof(RingHeader));
-
-        if (hdr.magic != HEADER_MAGIC || hdr.maxBytes != expectedMaxBytes) {
+        File file = LittleFS.open(m_idxPath, "r");
+        if (!file) {
             return false;
         }
 
-        if (computeHeaderCrc(hdr) != hdr.crc16) {
+        uint8_t raw[sizeof(RingIndex)];
+        const size_t n = file.read(raw, sizeof(raw));
+        file.close();
+        if (n != sizeof(raw)) {
             return false;
         }
 
-        if (hdr.head < DATA_START || hdr.head >= hdr.maxBytes || hdr.tail < DATA_START || hdr.tail >= hdr.maxBytes) {
+        RingIndex idx;
+        memcpy(&idx, raw, sizeof(RingIndex));
+
+        if (idx.magic != INDEX_MAGIC || idx.maxBytes != expectedMaxBytes || idx.numSegments != expectedNumSegs) {
+            return false;
+        }
+        if (computeIndexCrc(idx) != idx.crc16) {
+            return false;
+        }
+        if (idx.readSeg >= idx.numSegments || idx.writeSeg >= idx.numSegments) {
+            return false;
+        }
+        if (idx.readOffset > m_segMaxBytes || idx.writeOffset > m_segMaxBytes) {
             return false;
         }
 
-        m_header = hdr;
+        m_index = idx;
         return true;
     }
 
-    bool locateFrame(File& file, uint32_t& pos, uint16_t& outLen) const {
-        if (pos + FRAME_OVERHEAD > m_header.maxBytes) {
-            pos = DATA_START;
+    uint32_t countFramesInSegment(const char* segPath, uint32_t startOffset) const {
+        File file = LittleFS.open(segPath, "r");
+        if (!file) {
+            return 0U;
         }
+        const uint32_t fileSize = static_cast<uint32_t>(file.size());
+        uint32_t pos            = startOffset;
+        uint32_t frames         = 0U;
 
-        uint8_t lenRaw[sizeof(uint16_t)];
-        file.seek(pos, SeekSet);
-        if (file.read(lenRaw, sizeof(lenRaw)) != sizeof(lenRaw)) {
-            return false;
-        }
-
-        uint16_t len = 0U;
-        memcpy(&len, lenRaw, sizeof(len));
-
-        if (len == WRAP_SENTINEL) {
-            pos = DATA_START;
+        while ((pos + FRAME_OVERHEAD) <= fileSize) {
             file.seek(pos, SeekSet);
+            uint8_t lenRaw[sizeof(uint16_t)];
             if (file.read(lenRaw, sizeof(lenRaw)) != sizeof(lenRaw)) {
-                return false;
+                break;
             }
+            uint16_t len = 0U;
             memcpy(&len, lenRaw, sizeof(len));
+            if (len == 0U || (pos + FRAME_OVERHEAD + static_cast<uint32_t>(len)) > fileSize) {
+                break;
+            }
+            pos += FRAME_OVERHEAD + static_cast<uint32_t>(len);
+            ++frames;
         }
-
-        if (len == 0U || (pos + FRAME_OVERHEAD + static_cast<uint32_t>(len)) > m_header.maxBytes) {
-            return false;
-        }
-
-        outLen = len;
-        return true;
+        file.close();
+        return frames;
     }
 
-    bool dropOldestFrame(File& file) {
-        if (m_header.count == 0U) {
-            return false;
-        }
+    void dropReadSegment() {
+        char segPath[48];
+        makeSegPath(m_index.readSeg, segPath, sizeof(segPath));
 
-        uint32_t pos = m_header.tail;
-        uint16_t len = 0U;
-        if (!locateFrame(file, pos, len)) {
-            return false;
-        }
+        const uint32_t dropped = countFramesInSegment(segPath, m_index.readOffset);
+        LittleFS.remove(segPath);
 
-        m_header.tail = pos + FRAME_OVERHEAD + static_cast<uint32_t>(len);
-        --m_header.count;
-
-        if (m_header.count == 0U) {
-            m_header.head = DATA_START;
-            m_header.tail = DATA_START;
-        } else if (m_header.tail + FRAME_OVERHEAD > m_header.maxBytes) {
-            m_header.tail = DATA_START;
+        if (dropped >= m_index.count) {
+            m_index.count = 0U;
         } else {
-            // Normalizacja tail: jesli nastepna pozycja zawiera WRAP_SENTINEL, przeskocz od razu na DATA_START
-            uint8_t nextLenRaw[sizeof(uint16_t)];
-            file.seek(m_header.tail, SeekSet);
-            if (file.read(nextLenRaw, sizeof(nextLenRaw)) == sizeof(nextLenRaw)) {
-                uint16_t nextLen = 0U;
-                memcpy(&nextLen, nextLenRaw, sizeof(nextLen));
-                if (nextLen == WRAP_SENTINEL) {
-                    m_header.tail = DATA_START;
-                }
+            m_index.count -= dropped;
+        }
+
+        m_index.readSeg    = static_cast<uint16_t>((m_index.readSeg + 1U) % m_index.numSegments);
+        m_index.readOffset = 0U;
+        writeIndex();
+    }
+
+    void advanceReadSegment(bool removeFile) {
+        if (removeFile) {
+            char segPath[48];
+            makeSegPath(m_index.readSeg, segPath, sizeof(segPath));
+            LittleFS.remove(segPath);
+        }
+        m_index.readSeg    = static_cast<uint16_t>((m_index.readSeg + 1U) % m_index.numSegments);
+        m_index.readOffset = 0U;
+        writeIndex();
+    }
+
+    bool rotateWriteSegment() {
+        const uint16_t nextSeg = static_cast<uint16_t>((m_index.writeSeg + 1U) % m_index.numSegments);
+        if (nextSeg == m_index.readSeg && m_index.count > 0U) {
+            // Pelny bufor: drop-oldest calego najstarszego segmentu (~1/16 pojemnosci)
+            dropReadSegment();
+        }
+
+        char nextPath[48];
+        makeSegPath(nextSeg, nextPath, sizeof(nextPath));
+        if (LittleFS.exists(nextPath)) {
+            LittleFS.remove(nextPath);
+        }
+
+        m_index.writeSeg    = nextSeg;
+        m_index.writeOffset = 0U;
+        if (m_index.count == 0U) {
+            m_index.readSeg    = nextSeg;
+            m_index.readOffset = 0U;
+        }
+        return writeIndex();
+    }
+
+    bool resetAll(uint32_t maxFileBytes, uint16_t numSegs) {
+        char segPath[48];
+        for (uint16_t i = 0U; i < MAX_SEGMENTS; ++i) {
+            makeSegPath(i, segPath, sizeof(segPath));
+            if (LittleFS.exists(segPath)) {
+                LittleFS.remove(segPath);
             }
         }
 
-        return true;
-    }
-
-    bool resetLocked(File& file) {
-        m_header.head  = DATA_START;
-        m_header.tail  = DATA_START;
-        m_header.count = 0U;
-        return writeHeader(file);
+        m_index.magic       = INDEX_MAGIC;
+        m_index.maxBytes    = maxFileBytes;
+        m_index.readOffset  = 0U;
+        m_index.writeOffset = 0U;
+        m_index.count       = 0U;
+        m_index.readSeg     = 0U;
+        m_index.writeSeg    = 0U;
+        m_index.numSegments = numSegs;
+        return writeIndex();
     }
 };
